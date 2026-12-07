@@ -1,0 +1,420 @@
+// Sketch to draw a Garmin-inspired analogue clock + right-side weather panel
+// on a 3.5" ST7796 (480x320 in landscape) via LGFX_TFT_eSPI, with periodic
+// Haaretz RSS news flash overlays.
+
+#define WIFI_SSID      "ShiriHome"
+#define WIFI_PASSWORD  "shirihome035274757"
+
+#include <Arduino.h>
+#include <TimeLib.h>
+#include "LGFX_Setup.h"
+#include <SPI.h>
+
+#include "NotoSansBold15.h"
+#include "BarlowCondensed_Thin_24.h"
+#include "Hebrew_Condensed_Regular_24.h"
+
+TFT_eSPI tft = TFT_eSPI();
+TFT_eSprite face = TFT_eSprite(&tft);
+
+#define CLOCK_FG     0xE73C       // Crisp off-white / light grey
+#define CLOCK_DIM    0x7BEF       // Muted grey for outer minute labels/dots
+#define CLOCK_BG     TFT_BLACK
+#define SECCOND_FG   TFT_ORANGE
+#define ACCENT_FG    0xFD20       // Warm amber/orange accent
+#define RAIN_FG      0x3D9F       // Sky blue for rain/drizzle & precipitation %
+#define CLOUD_FG     0xBDF7       // Soft light grey for clouds
+#define PANEL_BG     0x1082       // Dark slate card background
+#define PANEL_BORDER 0x2945       // Subtle card border
+
+// Dial sized and offset to the left so the right side can host weather
+#define CLOCK_R       132.0f      // 265x265 sprite
+#define CLOCK_X_OFF   14          // Left margin offset in pixels
+#define H_HAND_LENGTH (CLOCK_R * 0.48f)
+#define M_HAND_LENGTH (CLOCK_R * 0.72f)
+#define S_HAND_LENGTH (CLOCK_R * 0.84f)
+
+#define FACE_W ((int)(CLOCK_R * 2) + 1)
+#define FACE_H ((int)(CLOCK_R * 2) + 1)
+
+#define SECOND_ANGLE (360.0f / 60.0f)
+#define MINUTE_ANGLE (SECOND_ANGLE / 60.0f)
+#define HOUR_ANGLE   (MINUTE_ANGLE / 12.0f)
+
+#define DEG2RAD 0.0174532925f
+
+// Time h:m:s
+uint8_t h = 0, m = 0, s = 0;
+float time_secs = h * 3600 + m * 60 + s;
+
+// Weather state (updated non-blockingly by Weather_Fetch.h)
+struct ForecastSlot {
+  char label[8];
+  int tempC;
+  int popPct;
+  int condCode;
+  bool isNight;
+};
+
+int weatherTempC     = 21;
+int weatherHighC     = 23;
+int weatherLowC      = 15;
+int weatherPopPct    = 0;
+int weatherCondCode  = 800;
+bool weatherIsNight  = false;
+const char* weatherCondition = "Clear Sky";
+ForecastSlot forecastSlots[3] = {
+  {"16:00", 22, 10, 800, false},
+  {"18:00", 20, 20, 802, false},
+  {"20:00", 18, 15, 801, true}
+};
+
+uint32_t targetTime = 0;
+bool initialDateRedrawn = false;
+
+void getCoord(float cx, float cy, float *xp, float *yp, float r, float angleDeg);
+static void renderFace(float t);
+static void renderWeatherPanel(void);
+static void drawCelsius(int x, int y, int tempC, uint8_t textSize,
+                        uint8_t datum, uint16_t color, uint16_t bg);
+static void drawWeatherIcon(int cx, int cy, int size, int code, bool isNight);
+static void drawOutlinedHand(float cx, float cy, float angleDeg, float length,
+                             float backLength, float outerWidth, float innerWidth);
+
+// Load after globals and forward declarations so headers can call back safely
+#include "NTP_Time.h"
+#include "Weather_Fetch.h"
+#include "News_Flash.h"
+
+// =========================================================================
+// Setup
+// =========================================================================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("Booting...");
+
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+
+  face.createSprite(FACE_W, FACE_H);
+
+  renderWeatherPanel();
+  renderFace(time_secs);
+  targetTime = millis() + 100;
+}
+
+// =========================================================================
+// Loop
+// =========================================================================
+void loop() {
+  if (targetTime < millis()) {
+    targetTime = millis() + 100;
+    time_secs += 0.100f;
+    if (time_secs >= 86400.0f) time_secs = 0.0f;
+
+    if (!newsFlashActive) {
+      renderFace(time_secs);
+    }
+    syncTime();
+
+    if (!initialDateRedrawn && timeValid) {
+      initialDateRedrawn = true;
+    }
+  }
+
+  updateWeatherNonBlocking();
+  updateNewsFlashNonBlocking();
+}
+
+// =========================================================================
+// Draw the watch face in the sprite (offset to the left)
+// =========================================================================
+static void renderFace(float t) {
+  float h_angle = t * HOUR_ANGLE;
+  float m_angle = t * MINUTE_ANGLE;
+  float s_angle = t * SECOND_ANGLE;
+
+  const int cx = (int)CLOCK_R;
+  const int cy = (int)CLOCK_R;
+
+  face.fillSprite(CLOCK_BG);
+  face.fillSmoothCircle(cx, cy, (int)CLOCK_R, CLOCK_BG);
+  face.drawCircle(cx, cy, (int)CLOCK_R - 2, PANEL_BORDER);
+
+  float xp = 0.0f, yp = 0.0f;
+  const float dotRadius  = CLOCK_R - 16.0f;
+  const float minNumR    = CLOCK_R - 7.5f;
+  const float hourNumR   = CLOCK_R - 31.0f;
+
+  face.loadFont(NotoSansBold15);
+
+  face.setTextDatum(MC_DATUM);
+  face.setTextSize(1);
+  for (int i = 0; i < 60; i++) {
+    float a = i * 6.0f;
+    getCoord(CLOCK_R, CLOCK_R, &xp, &yp, dotRadius, a);
+    bool isMajor = (i % 5 == 0);
+    face.fillSmoothCircle((int)roundf(xp), (int)roundf(yp), isMajor ? 2 : 1,
+                          isMajor ? CLOCK_FG : CLOCK_DIM);
+
+    if (isMajor) {
+      getCoord(CLOCK_R, CLOCK_R, &xp, &yp, minNumR, a);
+      char minBuf[3];
+      snprintf(minBuf, sizeof(minBuf), "%02d", i == 0 ? 60 : i);
+      face.setTextColor(CLOCK_DIM, CLOCK_BG);
+      face.drawString(minBuf, (int)roundf(xp), (int)roundf(yp));
+    }
+  }
+
+  face.unloadFont();
+  face.setFont(&BarlowCondensed_Thin_24);
+  face.setTextSize(1);
+  face.setTextColor(CLOCK_FG, CLOCK_BG);
+  for (int hr = 1; hr <= 12; hr++) {
+    getCoord(CLOCK_R, CLOCK_R, &xp, &yp, hourNumR, hr * 30.0f);
+    face.drawNumber(hr, (int)roundf(xp), (int)roundf(yp));
+  }
+
+  face.setFont(nullptr);
+  face.loadFont(NotoSansBold15);
+
+  face.setTextDatum(MC_DATUM);
+  face.setTextColor(CLOCK_FG, CLOCK_BG);
+  face.drawString("GARMIN", cx, cy - 52);
+
+  // Date readout positioned closer to the 3 o'clock numeral
+  time_t localNow = timeValid ? getLocalTime() : 0;
+  char dateBuf[12];
+  if (timeValid && year(localNow) > 2020) {
+    const char* dow = dayShortStr(weekday(localNow));
+    snprintf(dateBuf, sizeof(dateBuf), "%s %d", dow, day(localNow));
+  } else {
+    snprintf(dateBuf, sizeof(dateBuf), "May 31");
+  }
+  face.setTextDatum(MR_DATUM);
+  face.setTextColor(CLOCK_FG, CLOCK_BG);
+  face.drawString(dateBuf, cx + 74, cy + 2);
+
+  face.unloadFont();
+
+  drawOutlinedHand(CLOCK_R, CLOCK_R, h_angle, H_HAND_LENGTH, 9.0f, 7.5f, 3.4f);
+  drawOutlinedHand(CLOCK_R, CLOCK_R, m_angle, M_HAND_LENGTH, 11.0f, 6.5f, 2.8f);
+
+  float sxEnd = 0.0f, syEnd = 0.0f, sxTail = 0.0f, syTail = 0.0f;
+  getCoord(CLOCK_R, CLOCK_R, &sxEnd, &syEnd, S_HAND_LENGTH, s_angle);
+  getCoord(CLOCK_R, CLOCK_R, &sxTail, &syTail, -14.0f, s_angle);
+  face.drawWedgeLine((int)roundf(sxTail), (int)roundf(syTail),
+                     (int)roundf(sxEnd), (int)roundf(syEnd),
+                     1.4f, 1.0f, SECCOND_FG);
+
+  face.fillSmoothCircle(cx, cy, 6, ACCENT_FG);
+  face.fillSmoothCircle(cx, cy, 2, CLOCK_BG);
+
+  int32_t yPos = (tft.height() - FACE_H) / 2;
+  face.pushSprite(CLOCK_X_OFF, yPos, TFT_TRANSPARENT);
+}
+
+// =========================================================================
+// Helper to draw "<temp>°C" with a clean degree ring + 'C'
+// =========================================================================
+static void drawCelsius(int x, int y, int tempC, uint8_t textSize,
+                        uint8_t datum, uint16_t color, uint16_t bg) {
+  char numBuf[10];
+  snprintf(numBuf, sizeof(numBuf), "%d", tempC);
+
+  tft.setTextSize(textSize);
+  tft.setTextColor(color, bg);
+
+  const int charW = 6 * textSize;
+  const int charH = 8 * textSize;
+  const int gapW  = 1 * textSize;
+  const int degR  = (textSize >= 3) ? 3 : 2;
+  const int degD  = degR * 2 + 1;
+  const int totalW = (int)strlen(numBuf) * charW + gapW + degD + gapW + charW;
+
+  int leftX = x;
+  if (datum == MC_DATUM || datum == TC_DATUM || datum == BC_DATUM) {
+    leftX = x - totalW / 2;
+  } else if (datum == MR_DATUM || datum == TR_DATUM || datum == BR_DATUM) {
+    leftX = x - totalW;
+  }
+
+  int topY = y;
+  if (datum == ML_DATUM || datum == MC_DATUM || datum == MR_DATUM) {
+    topY = y - charH / 2;
+  } else if (datum == BL_DATUM || datum == BC_DATUM || datum == BR_DATUM) {
+    topY = y - charH;
+  }
+
+  tft.setTextDatum(TL_DATUM);
+  tft.drawString(numBuf, leftX, topY);
+
+  int degCx = leftX + (int)strlen(numBuf) * charW + gapW + degR;
+  int degCy = topY + degR + ((textSize >= 3) ? 1 : 0);
+  tft.drawCircle(degCx, degCy, degR, color);
+
+  int cX = degCx + degR + gapW + 1;
+  tft.drawString("C", cX, topY);
+  tft.setTextDatum(datum);
+}
+
+// =========================================================================
+// Draw right-side weather status & 2-hour forecast panel
+// =========================================================================
+static void renderWeatherPanel(void) {
+  if (newsFlashActive) return;
+
+  const int panelX = CLOCK_X_OFF + FACE_W + 10;
+  const int panelY = 16;
+  const int panelW = tft.width() - panelX - 12;
+  const int panelH = tft.height() - 32;
+
+  tft.fillRoundRect(panelX, panelY, panelW, panelH, 12, PANEL_BG);
+  tft.drawRoundRect(panelX, panelY, panelW, panelH, 12, PANEL_BORDER);
+
+  // Header & dynamic condition icon
+  drawWeatherIcon(panelX + 24, panelY + 28, 11, weatherCondCode, weatherIsNight);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(CLOCK_FG, PANEL_BG);
+  tft.setTextSize(1);
+  tft.drawString(WX_TOWN, panelX + 44, panelY + 28);
+
+  // Current temperature in °C
+  drawCelsius(panelX + 16, panelY + 68, weatherTempC, 3, ML_DATUM, CLOCK_FG, PANEL_BG);
+
+  // Condition & current precipitation chance + 24h High/Low in °C
+  tft.setTextSize(1);
+  tft.setTextColor(CLOCK_DIM, PANEL_BG);
+  tft.drawString(weatherCondition, panelX + 16, panelY + 100);
+
+  int curX = panelX + 16;
+  int metaY = panelY + 120;
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(ACCENT_FG, PANEL_BG);
+  tft.drawString("H:", curX, metaY);
+  curX += tft.textWidth("H:") + 2;
+  drawCelsius(curX, metaY, weatherHighC, 1, ML_DATUM, ACCENT_FG, PANEL_BG);
+  curX += tft.textWidth("23°C") + 8;
+
+  tft.setTextColor(ACCENT_FG, PANEL_BG);
+  tft.drawString("L:", curX, metaY);
+  curX += tft.textWidth("L:") + 2;
+  drawCelsius(curX, metaY, weatherLowC, 1, ML_DATUM, ACCENT_FG, PANEL_BG);
+  curX += tft.textWidth("15°C") + 10;
+
+  char popSummary[10];
+  snprintf(popSummary, sizeof(popSummary), "%d%%", weatherPopPct);
+  tft.setTextColor(RAIN_FG, PANEL_BG);
+  tft.drawString(popSummary, curX, metaY);
+
+  // Divider line before forecast rows
+  int divY = panelY + 138;
+  tft.drawFastHLine(panelX + 12, divY, panelW - 24, PANEL_BORDER);
+
+  // 3-slot 2-hour forecast list: 24h time | icon | precip % | temp in °C
+  for (int i = 0; i < 3; i++) {
+    int rowY = divY + 22 + (i * 34);
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(CLOCK_DIM, PANEL_BG);
+    tft.drawString(forecastSlots[i].label, panelX + 14, rowY);
+
+    drawWeatherIcon(panelX + 64, rowY, 7,
+                    forecastSlots[i].condCode, forecastSlots[i].isNight);
+
+    char popBuf[8];
+    snprintf(popBuf, sizeof(popBuf), "%d%%", forecastSlots[i].popPct);
+    tft.setTextColor(RAIN_FG, PANEL_BG);
+    tft.drawString(popBuf, panelX + 82, rowY);
+
+    drawCelsius(panelX + panelW - 14, rowY, forecastSlots[i].tempC,
+                1, MR_DATUM, CLOCK_FG, PANEL_BG);
+  }
+}
+
+// =========================================================================
+// Vector weather condition icons mapped from OpenWeatherMap condition IDs
+// =========================================================================
+static void drawCloudShape(int cx, int cy, int r, uint16_t color) {
+  tft.fillCircle(cx - r / 2, cy + 1, r / 2, color);
+  tft.fillCircle(cx + r / 6, cy - r / 4, (r * 3) / 5, color);
+  tft.fillCircle(cx + (r * 3) / 5, cy + 1, r / 2, color);
+  tft.fillRoundRect(cx - r, cy, r * 2, (r * 3) / 5 + 1, 3, color);
+}
+
+static void drawSunShape(int cx, int cy, int r, uint16_t color) {
+  tft.fillCircle(cx, cy, r / 2 + 1, color);
+  for (int i = 0; i < 8; i++) {
+    float a = i * 45.0f * DEG2RAD;
+    int x1 = cx + (int)roundf(cosf(a) * (r - 2));
+    int y1 = cy + (int)roundf(sinf(a) * (r - 2));
+    int x2 = cx + (int)roundf(cosf(a) * (r + 2));
+    int y2 = cy + (int)roundf(sinf(a) * (r + 2));
+    tft.drawLine(x1, y1, x2, y2, color);
+  }
+}
+
+static void drawMoonShape(int cx, int cy, int r, uint16_t color, uint16_t bg) {
+  tft.fillCircle(cx, cy, (r * 3) / 4, color);
+  tft.fillCircle(cx + r / 3, cy - r / 4, (r * 3) / 5, bg);
+}
+
+static void drawWeatherIcon(int cx, int cy, int size, int code, bool isNight) {
+  if (code == 800) {
+    if (isNight) drawMoonShape(cx, cy, size, ACCENT_FG, PANEL_BG);
+    else         drawSunShape(cx, cy, size, ACCENT_FG);
+  } else if (code == 801 || code == 802) {
+    if (isNight) drawMoonShape(cx - size / 3, cy - size / 4, (size * 3) / 4, ACCENT_FG, PANEL_BG);
+    else         drawSunShape(cx - size / 3, cy - size / 4, (size * 3) / 4, ACCENT_FG);
+    drawCloudShape(cx + 1, cy + 2, (size * 3) / 4, CLOUD_FG);
+  } else if (code == 803 || code == 804) {
+    drawCloudShape(cx, cy, (size * 4) / 5, CLOUD_FG);
+  } else if (code >= 300 && code < 600) {
+    drawCloudShape(cx, cy - 2, (size * 3) / 4, CLOUD_FG);
+    for (int d = -1; d <= 1; d++) {
+      int rx = cx + d * (size / 2);
+      tft.drawLine(rx, cy + size / 3, rx - 2, cy + size - 1, RAIN_FG);
+    }
+  } else if (code >= 200 && code < 300) {
+    drawCloudShape(cx, cy - 2, (size * 3) / 4, CLOUD_FG);
+    tft.drawLine(cx + 1, cy + 2, cx - 2, cy + size / 2 + 1, ACCENT_FG);
+    tft.drawLine(cx - 2, cy + size / 2 + 1, cx + 2, cy + size / 2 + 1, ACCENT_FG);
+    tft.drawLine(cx + 2, cy + size / 2 + 1, cx - 1, cy + size, ACCENT_FG);
+  } else if (code >= 600 && code < 700) {
+    drawCloudShape(cx, cy - 2, (size * 3) / 4, CLOUD_FG);
+    for (int d = -1; d <= 1; d++) {
+      tft.fillCircle(cx + d * (size / 2), cy + (size * 2) / 3, 1, CLOCK_FG);
+    }
+  } else {
+    for (int row = -1; row <= 1; row++) {
+      int ly = cy + row * (size / 3);
+      tft.drawFastHLine(cx - (size * 3) / 4, ly, (size * 3) / 2, CLOCK_DIM);
+    }
+  }
+}
+
+// =========================================================================
+// Draw an outlined (hollow-core) watch hand
+// =========================================================================
+static void drawOutlinedHand(float cx, float cy, float angleDeg, float length,
+                             float backLength, float outerWidth, float innerWidth) {
+  float xTip = 0.0f, yTip = 0.0f, xBack = 0.0f, yBack = 0.0f;
+  getCoord(cx, cy, &xTip, &yTip, length, angleDeg);
+  getCoord(cx, cy, &xBack, &yBack, -backLength, angleDeg);
+
+  face.drawWideLine((int)roundf(xBack), (int)roundf(yBack),
+                    (int)roundf(xTip), (int)roundf(yTip),
+                    outerWidth, CLOCK_FG);
+  face.drawWideLine((int)roundf(xBack), (int)roundf(yBack),
+                    (int)roundf(xTip), (int)roundf(yTip),
+                    innerWidth, CLOCK_BG);
+}
+
+// =========================================================================
+// Polar-to-Cartesian coordinate helper (0 deg = 12 o'clock)
+// =========================================================================
+void getCoord(float cx, float cy, float *xp, float *yp, float r, float angleDeg) {
+  float rad = (angleDeg - 90.0f) * DEG2RAD;
+  *xp = cosf(rad) * r + cx;
+  *yp = sinf(rad) * r + cy;
+}

@@ -1,0 +1,989 @@
+#pragma once
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <NetworkClientSecure.h>
+#include <HTTPClient.h>
+#include <esp_heap_caps.h>
+#include "Hebrew_Condensed_Regular_24.h"
+
+#define HAARETZ_RSS_URL "https://www.haaretz.co.il/srv/rss---feedly"
+#define YNET_RSS_URL    "https://www.ynet.co.il/Integration/StoryRss1854.xml"
+#define WALLA_RSS_URL   "https://www.walla.co.il/rss/feed/news/breaking-news"
+
+static const int NUM_SOURCES = 3;
+static const int HEADLINES_PER_SOURCE = 6;
+static const int DISPLAY_BULLETS = 3;
+static const uint32_t NEWS_FETCH_INTERVAL_MS = 20UL * 60UL * 1000UL;
+static const uint32_t NEWS_RETRY_INTERVAL_MS = 2UL * 60UL * 1000UL;
+static const uint32_t NEWS_FLASH_DURATION_MS = 32000UL;
+
+static const int MAX_SCROLL_LINES = 36;
+static const int SCROLL_LINE_H = 30;
+static const uint32_t SCROLL_STEP_MS = 45UL;
+static const float SCROLL_STEP_PX = 1.5f;
+
+struct NewsSource {
+    const char* url;
+    const char* headerHe;
+    const char* logName;
+    char titles[HEADLINES_PER_SOURCE][150];
+    int count;
+    int cursor;
+};
+
+static NewsSource newsSources[NUM_SOURCES] = {
+  { HAARETZ_RSS_URL, "הארץ - מבזקים", "Haaretz",{}, 0, 0 },
+  { YNET_RSS_URL,    "Ynet - מבזקים",  "Ynet",{}, 0, 0 },
+  { WALLA_RSS_URL,   "וואלה - מבזקים", "Walla",{}, 0, 0 }
+};
+
+static int activeSourceIdx = 0;
+
+static bool newsFlashActive = false;
+static uint32_t newsFlashEndMs = 0;
+static uint32_t newsNextCycleMs = 15000UL;
+static uint32_t newsNextFetchMs = 0;
+static bool newsFetchPending = true;
+static bool newsLoggedWaitingWifi = false;
+
+// Scroll state for all 6 headlines
+static char s_scrollLines[MAX_SCROLL_LINES][160];
+static int s_scrollLineCount = 0;
+static float s_scrollOffsetPx = 0.0f;
+static uint32_t s_lastScrollStepMs = 0;
+static TFT_eSprite s_scrollSprite(&tft);
+static bool s_scrollSpriteReady = false;
+
+// Static scratch buffers to keep loopTask stack usage minimal
+static char s_newsCopy[160];
+static char s_newsWords[24][48];
+static const char* s_newsWordPtrs[24];
+static char s_newsLineBuf[160];
+static char s_newsWordOut[48];
+static char s_newsHeaderRtl[64];
+
+static void* allocNewsBuf(size_t bytes) {
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > bytes + 8192) {
+        void* p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (p) return p;
+    }
+    return heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+}
+
+// =========================================================================
+// Minimal self-contained DEFLATE/GZIP decompressor
+// =========================================================================
+namespace TinyInflate {
+
+    struct BitReader {
+        const uint8_t* data;
+        size_t size;
+        size_t bytePos;
+        uint32_t bitBuf;
+        int bitCount;
+        bool error;
+    };
+
+    static inline void brInit(BitReader& br, const uint8_t* data, size_t size) {
+        br.data = data;
+        br.size = size;
+        br.bytePos = 0;
+        br.bitBuf = 0;
+        br.bitCount = 0;
+        br.error = false;
+    }
+
+    static inline void brFill(BitReader& br) {
+        while (br.bitCount <= 24 && br.bytePos < br.size) {
+            br.bitBuf |= (uint32_t)br.data[br.bytePos++] << br.bitCount;
+            br.bitCount += 8;
+        }
+    }
+
+    static inline uint32_t brPeek(BitReader& br, int n) {
+        brFill(br);
+        if (br.bitCount < n) {
+            br.error = true;
+            return 0;
+        }
+        return br.bitBuf & ((1UL << n) - 1UL);
+    }
+
+    static inline void brDrop(BitReader& br, int n) {
+        if (br.bitCount < n) {
+            br.error = true;
+            br.bitCount = 0;
+            br.bitBuf = 0;
+            return;
+        }
+        br.bitBuf >>= n;
+        br.bitCount -= n;
+    }
+
+    static inline uint32_t brRead(BitReader& br, int n) {
+        uint32_t v = brPeek(br, n);
+        brDrop(br, n);
+        return v;
+    }
+
+    static inline void brAlignByte(BitReader& br) {
+        int rem = br.bitCount & 7;
+        if (rem) brDrop(br, rem);
+    }
+
+    static inline uint16_t brReadU16Aligned(BitReader& br) {
+        brAlignByte(br);
+        if (br.bitCount >= 16) {
+            uint16_t v = (uint16_t)(br.bitBuf & 0xFFFF);
+            brDrop(br, 16);
+            return v;
+        }
+        if (br.bytePos + 2 > br.size) {
+            br.error = true;
+            return 0;
+        }
+        uint16_t v = (uint16_t)br.data[br.bytePos] | ((uint16_t)br.data[br.bytePos + 1] << 8);
+        br.bytePos += 2;
+        return v;
+    }
+
+    struct HuffTable {
+        static const int MAX_BITS = 15;
+        static const int MAX_SYMS = 288;
+        int counts[MAX_BITS + 1];
+        int symbols[MAX_SYMS];
+    };
+
+    static bool buildHuffTable(HuffTable& ht, const int* lengths, int numSyms) {
+        memset(ht.counts, 0, sizeof(ht.counts));
+        for (int i = 0; i < numSyms; i++) {
+            int l = lengths[i];
+            if (l < 0 || l > HuffTable::MAX_BITS) return false;
+            ht.counts[l]++;
+        }
+        ht.counts[0] = 0;
+
+        int offsets[HuffTable::MAX_BITS + 1];
+        int code = 0;
+        for (int bits = 1; bits <= HuffTable::MAX_BITS; bits++) {
+            code = (code + ht.counts[bits - 1]) << 1;
+            offsets[bits] = code;
+        }
+
+        for (int sym = 0; sym < numSyms; sym++) {
+            int len = lengths[sym];
+            if (len != 0) {
+                int idx = offsets[len]++;
+                if (idx < 0 || idx >= HuffTable::MAX_SYMS) return false;
+                ht.symbols[idx] = sym;
+            }
+        }
+        return true;
+    }
+
+    static int decodeHuff(BitReader& br, const HuffTable& ht) {
+        int code = 0;
+        int first = 0;
+        int index = 0;
+        for (int len = 1; len <= HuffTable::MAX_BITS; len++) {
+            code |= (int)brRead(br, 1);
+            if (br.error) return -1;
+            int count = ht.counts[len];
+            if (code - count < first) {
+                int pos = index + (code - first);
+                if (pos < 0 || pos >= HuffTable::MAX_SYMS) return -1;
+                return ht.symbols[pos];
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        return -1;
+    }
+
+    static size_t inflateDeflate(const uint8_t* src, size_t srcLen, uint8_t* dst, size_t dstCap,
+        bool* outErr = nullptr) {
+        if (outErr) *outErr = false;
+        if (!src || !dst || dstCap == 0) return 0;
+
+        BitReader br;
+        brInit(br, src, srcLen);
+        size_t outPos = 0;
+
+        static const int lenBase[29] = {
+          3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+          35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+        };
+        static const int lenExtra[29] = {
+          0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+          3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+        };
+        static const int distBase[30] = {
+          1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+          257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+        };
+        static const int distExtra[30] = {
+          0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+          7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+        };
+        static const int clOrder[19] = {
+          16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+        };
+
+        bool bfinal = false;
+        while (!bfinal && !br.error) {
+            bfinal = (brRead(br, 1) != 0);
+            uint32_t btype = brRead(br, 2);
+            if (br.error) break;
+
+            if (btype == 0) {
+                uint16_t len = brReadU16Aligned(br);
+                (void)brReadU16Aligned(br);
+                if (br.error) break;
+                for (uint16_t i = 0; i < len; i++) {
+                    uint8_t b = 0;
+                    if (br.bitCount >= 8) {
+                        b = (uint8_t)brRead(br, 8);
+                    }
+                    else {
+                        if (br.bytePos >= br.size) { br.error = true; break; }
+                        b = br.data[br.bytePos++];
+                    }
+                    if (outPos >= dstCap - 1) { dst[outPos] = '\0'; return outPos; }
+                    dst[outPos++] = b;
+                }
+            }
+            else if (btype == 1 || btype == 2) {
+                HuffTable litTable, distTable;
+
+                if (btype == 1) {
+                    int litLens[288];
+                    for (int i = 0; i <= 143; i++) litLens[i] = 8;
+                    for (int i = 144; i <= 255; i++) litLens[i] = 9;
+                    for (int i = 256; i <= 279; i++) litLens[i] = 7;
+                    for (int i = 280; i <= 287; i++) litLens[i] = 8;
+                    if (!buildHuffTable(litTable, litLens, 288)) { br.error = true; break; }
+
+                    int distLens[32];
+                    for (int i = 0; i < 32; i++) distLens[i] = 5;
+                    if (!buildHuffTable(distTable, distLens, 32)) { br.error = true; break; }
+                }
+                else {
+                    int hlit = (int)brRead(br, 5) + 257;
+                    int hdist = (int)brRead(br, 5) + 1;
+                    int hclen = (int)brRead(br, 4) + 4;
+                    if (br.error || hlit > 286 || hdist > 30) { br.error = true; break; }
+
+                    int clLens[19] = { 0 };
+                    for (int i = 0; i < hclen; i++) {
+                        clLens[clOrder[i]] = (int)brRead(br, 3);
+                    }
+                    HuffTable clTable;
+                    if (!buildHuffTable(clTable, clLens, 19)) { br.error = true; break; }
+
+                    int totalSyms = hlit + hdist;
+                    int codeLens[320] = { 0 };
+                    int idx = 0;
+                    while (idx < totalSyms && !br.error) {
+                        int sym = decodeHuff(br, clTable);
+                        if (sym < 0) { br.error = true; break; }
+                        if (sym < 16) {
+                            codeLens[idx++] = sym;
+                        }
+                        else if (sym == 16) {
+                            int rep = (int)brRead(br, 2) + 3;
+                            int prev = (idx > 0) ? codeLens[idx - 1] : 0;
+                            while (rep-- > 0 && idx < totalSyms) codeLens[idx++] = prev;
+                        }
+                        else if (sym == 17) {
+                            int rep = (int)brRead(br, 3) + 3;
+                            while (rep-- > 0 && idx < totalSyms) codeLens[idx++] = 0;
+                        }
+                        else if (sym == 18) {
+                            int rep = (int)brRead(br, 7) + 11;
+                            while (rep-- > 0 && idx < totalSyms) codeLens[idx++] = 0;
+                        }
+                    }
+                    if (br.error || idx != totalSyms) { br.error = true; break; }
+
+                    if (!buildHuffTable(litTable, codeLens, hlit)) { br.error = true; break; }
+                    if (!buildHuffTable(distTable, codeLens + hlit, hdist)) { br.error = true; break; }
+                }
+
+                while (!br.error) {
+                    int sym = decodeHuff(br, litTable);
+                    if (sym < 0 || br.error) { br.error = true; break; }
+                    if (sym < 256) {
+                        if (outPos >= dstCap - 1) { dst[outPos] = '\0'; return outPos; }
+                        dst[outPos++] = (uint8_t)sym;
+                    }
+                    else if (sym == 256) {
+                        break;
+                    }
+                    else {
+                        int lenIdx = sym - 257;
+                        if (lenIdx < 0 || lenIdx >= 29) { br.error = true; break; }
+                        int length = lenBase[lenIdx] + (int)brRead(br, lenExtra[lenIdx]);
+
+                        int dSym = decodeHuff(br, distTable);
+                        if (dSym < 0 || dSym >= 30 || br.error) { br.error = true; break; }
+                        int distance = distBase[dSym] + (int)brRead(br, distExtra[dSym]);
+                        if (distance <= 0 || (size_t)distance > outPos) { br.error = true; break; }
+
+                        for (int k = 0; k < length; k++) {
+                            if (outPos >= dstCap - 1) { dst[outPos] = '\0'; return outPos; }
+                            dst[outPos] = dst[outPos - (size_t)distance];
+                            outPos++;
+                        }
+                    }
+                }
+            }
+            else {
+                br.error = true;
+                break;
+            }
+        }
+
+        if (outErr) *outErr = (br.error && outPos == 0);
+        dst[outPos] = '\0';
+        return outPos;
+    }
+
+    static size_t gunzipBuffer(const uint8_t* gz, size_t gzLen, uint8_t* dst, size_t dstCap,
+        bool* outErr = nullptr) {
+        if (outErr) *outErr = false;
+        if (!gz || gzLen < 12 || gz[0] != 0x1F || gz[1] != 0x8B || gz[2] != 8) {
+            if (outErr) *outErr = true;
+            return 0;
+        }
+
+        uint8_t flg = gz[3];
+        size_t pos = 10;
+        if (flg & 0x04) {
+            if (pos + 2 > gzLen) { if (outErr) *outErr = true; return 0; }
+            uint16_t xlen = (uint16_t)gz[pos] | ((uint16_t)gz[pos + 1] << 8);
+            pos += 2 + xlen;
+        }
+        if (flg & 0x08) {
+            while (pos < gzLen && gz[pos] != 0) pos++;
+            if (pos < gzLen) pos++;
+        }
+        if (flg & 0x10) {
+            while (pos < gzLen && gz[pos] != 0) pos++;
+            if (pos < gzLen) pos++;
+        }
+        if (flg & 0x02) {
+            pos += 2;
+        }
+        if (pos >= gzLen) {
+            if (outErr) *outErr = true;
+            return 0;
+        }
+
+        size_t defLen = (gzLen > pos + 8) ? (gzLen - pos - 8) : (gzLen - pos);
+        return inflateDeflate(gz + pos, defLen, dst, dstCap, outErr);
+    }
+
+} // namespace TinyInflate
+
+static bool isHebrewLeadByte(uint8_t b0, uint8_t b1) {
+    return (b0 == 0xD6 && b1 >= 0x90) || (b0 == 0xD7 && b1 <= 0xBF);
+}
+
+static bool containsHebrewUtf8(const char* s) {
+    if (!s) return false;
+    size_t len = strlen(s);
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (isHebrewLeadByte((uint8_t)s[i], (uint8_t)s[i + 1])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool hasDigitsOrPunctuation(const char* s) {
+    if (!s) return false;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        char c = s[i];
+        if ((c >= '0' && c <= '9') || c == '%' || c == '-' || c == ':' || c == '.' || c == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void trimSpacesAndCrlf(char* s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    size_t start = 0;
+    while (start < len && (s[start] == ' ' || s[start] == '\n' || s[start] == '\r' || s[start] == '\t')) {
+        start++;
+    }
+    if (start > 0) {
+        memmove(s, s + start, len - start + 1);
+        len -= start;
+    }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+}
+
+static void cleanHeadlineText(char* s) {
+    if (!s) return;
+
+    trimSpacesAndCrlf(s);
+
+    const char* cdataOpen = "<![CDATA[";
+    const char* cdataClose = "]]>";
+    char* openPtr = strstr(s, cdataOpen);
+    if (openPtr != nullptr) {
+        char* afterOpen = openPtr + strlen(cdataOpen);
+        memmove(s, afterOpen, strlen(afterOpen) + 1);
+    }
+    char* closePtr = strstr(s, cdataClose);
+    if (closePtr != nullptr) {
+        *closePtr = '\0';
+    }
+
+    struct Rep { const char* from; const char* to; };
+    static const Rep reps[] = {
+      { "&quot;", "\"" },
+      { "&apos;", "'" },
+      { "&#39;",  "'" },
+      { "&amp;",  "&" },
+      { "&lt;",   "<" },
+      { "&gt;",   ">" }
+    };
+
+    for (size_t r = 0; r < sizeof(reps) / sizeof(reps[0]); r++) {
+        char* p = s;
+        size_t fLen = strlen(reps[r].from);
+        size_t tLen = strlen(reps[r].to);
+        while ((p = strstr(p, reps[r].from)) != nullptr) {
+            memmove(p + tLen, p + fLen, strlen(p + fLen) + 1);
+            memcpy(p, reps[r].to, tLen);
+            p += tLen;
+        }
+    }
+
+    trimSpacesAndCrlf(s);
+}
+
+// Reverses pure Hebrew words; leaves tokens containing numbers or punctuation unchanged
+static void prepareWordForLGFX(const char* src, char* dst, size_t dstSize) {
+    if (!src || dstSize == 0) return;
+    size_t len = strlen(src);
+    if (len == 0) {
+        dst[0] = '\0';
+        return;
+    }
+
+    if (!containsHebrewUtf8(src) || hasDigitsOrPunctuation(src)) {
+        strlcpy(dst, src, dstSize);
+        return;
+    }
+
+    size_t offsets[64];
+    int glyphCount = 0;
+    size_t i = 0;
+    while (i < len && glyphCount < 63) {
+        offsets[glyphCount++] = i;
+        uint8_t c = (uint8_t)src[i];
+        if ((c & 0x80) == 0)      i += 1;
+        else if ((c & 0xE0) == 0xC0) i += 2;
+        else if ((c & 0xF0) == 0xE0) i += 3;
+        else if ((c & 0xF8) == 0xF0) i += 4;
+        else                         i += 1;
+    }
+
+    size_t outPos = 0;
+    for (int g = glyphCount - 1; g >= 0; g--) {
+        size_t start = offsets[g];
+        size_t charBytes = (g + 1 < glyphCount) ? (offsets[g + 1] - start) : (len - start);
+        if (outPos + charBytes + 1 >= dstSize) break;
+        memcpy(dst + outPos, src + start, charBytes);
+        outPos += charBytes;
+    }
+    dst[outPos] = '\0';
+}
+
+static void buildRtlDisplayLine(const char* const words[], int startWord, int endWord,
+    bool isFirstLineOfBullet, char* outLine, size_t outSize) {
+    outLine[0] = '\0';
+    size_t pos = 0;
+
+    for (int w = endWord - 1; w >= startWord; w--) {
+        prepareWordForLGFX(words[w], s_newsWordOut, sizeof(s_newsWordOut));
+        size_t wLen = strlen(s_newsWordOut);
+        size_t need = wLen + (pos > 0 ? 1 : 0);
+        if (pos + need + 1 >= outSize) break;
+        if (pos > 0) {
+            outLine[pos++] = ' ';
+        }
+        memcpy(outLine + pos, s_newsWordOut, wLen);
+        pos += wLen;
+    }
+
+    if (isFirstLineOfBullet) {
+        const char* marker = " -";
+        size_t mLen = strlen(marker);
+        if (pos + mLen + 1 < outSize) {
+            memcpy(outLine + pos, marker, mLen);
+            pos += mLen;
+        }
+    }
+
+    outLine[pos] = '\0';
+}
+
+static void buildHebrewTitleRtl(const char* titleText, char* outBuf, size_t outSize) {
+    char tmp[64];
+    strlcpy(tmp, titleText, sizeof(tmp));
+    const char* tWords[8];
+    int wc = 0;
+    char* tok = strtok(tmp, " ");
+    while (tok != nullptr && wc < 8) {
+        tWords[wc++] = tok;
+        tok = strtok(nullptr, " ");
+    }
+    buildRtlDisplayLine(tWords, 0, wc, false, outBuf, outSize);
+}
+
+static bool equalsIgnoreCaseAscii(const char* a, const char* b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int parseTitlesFromBuffer(const char* xml, size_t len, NewsSource& src) {
+    if (!xml || len == 0) return 0;
+
+    bool inItem = false;
+    bool inTitle = false;
+    bool inCdata = false;
+
+    char tagBuf[32];
+    size_t tagPos = 0;
+    bool readingTag = false;
+
+    char titleBuf[sizeof(src.titles[0])];
+    size_t titlePos = 0;
+    int found = 0;
+
+    const char* cdataStart = "<![CDATA[";
+    const char* cdataEnd = "]]>";
+    const size_t cdataStartLen = strlen(cdataStart);
+    const size_t cdataEndLen = strlen(cdataEnd);
+
+    for (size_t idx = 0; idx < len && found < HEADLINES_PER_SOURCE; idx++) {
+        char ch = xml[idx];
+
+        if (inItem && inTitle) {
+            if (!inCdata) {
+                if (titlePos < sizeof(titleBuf) - 1) {
+                    titleBuf[titlePos++] = ch;
+                }
+                titleBuf[titlePos] = '\0';
+
+                if (titlePos >= cdataStartLen &&
+                    strncmp(titleBuf + titlePos - cdataStartLen, cdataStart, cdataStartLen) == 0) {
+                    inCdata = true;
+                    titlePos -= cdataStartLen;
+                    titleBuf[titlePos] = '\0';
+                }
+                else if (ch == '<') {
+                    if (titlePos > 0) titlePos--;
+                    titleBuf[titlePos] = '\0';
+                    inTitle = false;
+                    cleanHeadlineText(titleBuf);
+                    if (titleBuf[0] != '\0') {
+                        strlcpy(src.titles[found], titleBuf, sizeof(src.titles[found]));
+                        found++;
+                    }
+                    readingTag = true;
+                    tagPos = 0;
+                }
+            }
+            else {
+                if (titlePos < sizeof(titleBuf) - 1) {
+                    titleBuf[titlePos++] = ch;
+                }
+                titleBuf[titlePos] = '\0';
+
+                if (titlePos >= cdataEndLen &&
+                    strncmp(titleBuf + titlePos - cdataEndLen, cdataEnd, cdataEndLen) == 0) {
+                    inCdata = false;
+                    titlePos -= cdataEndLen;
+                    titleBuf[titlePos] = '\0';
+                }
+            }
+            continue;
+        }
+
+        if (ch == '<') {
+            readingTag = true;
+            tagPos = 0;
+            continue;
+        }
+
+        if (readingTag) {
+            if (ch == '>') {
+                tagBuf[tagPos] = '\0';
+                readingTag = false;
+
+                char tagName[24];
+                size_t n = 0;
+                while (tagBuf[n] && tagBuf[n] != ' ' && tagBuf[n] != '/' && n < sizeof(tagName) - 1) {
+                    tagName[n] = tagBuf[n];
+                    n++;
+                }
+                tagName[n] = '\0';
+
+                if (equalsIgnoreCaseAscii(tagName, "item")) {
+                    inItem = true;
+                    inTitle = false;
+                    inCdata = false;
+                    titlePos = 0;
+                }
+                else if (tagBuf[0] == '/' && equalsIgnoreCaseAscii(tagBuf + 1, "item")) {
+                    inItem = false;
+                    inTitle = false;
+                    inCdata = false;
+                }
+                else if (inItem && equalsIgnoreCaseAscii(tagName, "title")) {
+                    inTitle = true;
+                    inCdata = false;
+                    titlePos = 0;
+                }
+            }
+            else if (tagPos < sizeof(tagBuf) - 1) {
+                tagBuf[tagPos++] = ch;
+            }
+        }
+    }
+
+    return found;
+}
+
+static bool fetchSingleRssSource(NewsSource& src) {
+    if (WiFi.status() != WL_CONNECTED) return false;
+
+    Serial.printf("[NEWS] %s: connecting...\n", src.logName);
+
+    NetworkClientSecure client;
+    client.setInsecure();
+    client.setHandshakeTimeout(6);
+
+    HTTPClient http;
+    http.setTimeout(6000);
+    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+    http.setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+
+    const char* headerKeys[] = { "Content-Encoding", "Content-Type" };
+    http.collectHeaders(headerKeys, 2);
+
+    if (!http.begin(client, src.url)) {
+        Serial.printf("[NEWS] %s: http.begin failed\n", src.logName);
+        return false;
+    }
+
+    int httpCode = http.GET();
+    Serial.printf("[NEWS] %s: GET -> %d\n", src.logName, httpCode);
+    if (httpCode != HTTP_CODE_OK) {
+        http.end();
+        return false;
+    }
+
+    String encoding = http.header("Content-Encoding");
+    WiFiClient* stream = http.getStreamPtr();
+
+    const size_t rawCap = 32768;
+    uint8_t* rawBuf = (uint8_t*)allocNewsBuf(rawCap);
+    if (!rawBuf) {
+        Serial.printf("[NEWS] %s: alloc failed\n", src.logName);
+        http.end();
+        return false;
+    }
+
+    size_t rawLen = 0;
+    uint32_t lastByteMs = millis();
+    uint32_t startMs = millis();
+
+    while (rawLen < rawCap - 1 && (millis() - startMs) < 10000UL) {
+        int avail = stream->available();
+        if (avail > 0) {
+            lastByteMs = millis();
+            int toRead = min(avail, (int)(rawCap - 1 - rawLen));
+            int n = stream->readBytes((char*)(rawBuf + rawLen), toRead);
+            if (n > 0) {
+                rawLen += (size_t)n;
+            }
+        }
+        else {
+            if (!http.connected() || (millis() - lastByteMs) > 5000UL) {
+                break;
+            }
+            delay(2);
+        }
+    }
+    rawBuf[rawLen] = '\0';
+    http.end();
+
+    bool isGzip = (encoding.indexOf("gzip") >= 0) ||
+        (rawLen >= 2 && rawBuf[0] == 0x1F && rawBuf[1] == 0x8B);
+
+    int found = 0;
+    size_t infLen = 0;
+    bool infErr = false;
+
+    if (isGzip) {
+        const size_t outCap = 49152;
+        uint8_t* outBuf = (uint8_t*)allocNewsBuf(outCap);
+        if (outBuf) {
+            infLen = TinyInflate::gunzipBuffer(rawBuf, rawLen, outBuf, outCap, &infErr);
+            if (infLen > 0) {
+                found = parseTitlesFromBuffer((const char*)outBuf, infLen, src);
+            }
+            heap_caps_free(outBuf);
+        }
+    }
+    else {
+        found = parseTitlesFromBuffer((const char*)rawBuf, rawLen, src);
+    }
+
+    if (found > 0) {
+        src.count = found;
+        src.cursor = 0;
+        heap_caps_free(rawBuf);
+        Serial.printf("[NEWS] %s: loaded %d headlines\n", src.logName, src.count);
+        return true;
+    }
+
+    bool hasItemTag = (!isGzip && rawLen > 0 && strstr((const char*)rawBuf, "<item") != nullptr);
+    bool hasTitleTag = (!isGzip && rawLen > 0 && strstr((const char*)rawBuf, "<title") != nullptr);
+    Serial.printf("[NEWS] %s: 0 headlines (raw=%u, inf=%u, gzip=%d, infErr=%d, hasItem=%d, hasTitle=%d)\n",
+        src.logName, (unsigned)rawLen, (unsigned)infLen,
+        isGzip ? 1 : 0, infErr ? 1 : 0, hasItemTag ? 1 : 0, hasTitleTag ? 1 : 0);
+
+    heap_caps_free(rawBuf);
+    return false;
+}
+
+static bool fetchAllNewsSources(void) {
+    Serial.println("[NEWS] Fetching RSS sources...");
+    int okCount = 0;
+    for (int s = 0; s < NUM_SOURCES; s++) {
+        if (fetchSingleRssSource(newsSources[s])) {
+            okCount++;
+        }
+    }
+    return (okCount > 0);
+}
+
+static int findNextPopulatedSource(int startIdx) {
+    for (int offset = 0; offset < NUM_SOURCES; offset++) {
+        int idx = (startIdx + offset) % NUM_SOURCES;
+        if (newsSources[idx].count > 0) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+// Pre-wraps all downloaded headlines for `src` into display lines for smooth scrolling
+static void buildScrollLinesForSource(const NewsSource& src, int maxLineW) {
+    s_scrollLineCount = 0;
+    tft.setFont(&Hebrew_Condensed_Regular_24);
+    tft.setTextSize(1);
+
+    int itemsToShow = min(HEADLINES_PER_SOURCE, src.count);
+    for (int b = 0; b < itemsToShow && s_scrollLineCount < MAX_SCROLL_LINES; b++) {
+        strlcpy(s_newsCopy, src.titles[b], sizeof(s_newsCopy));
+
+        int wordCount = 0;
+        char* tok = strtok(s_newsCopy, " ");
+        while (tok != nullptr && wordCount < 24) {
+            strlcpy(s_newsWords[wordCount], tok, sizeof(s_newsWords[wordCount]));
+            s_newsWordPtrs[wordCount] = s_newsWords[wordCount];
+            wordCount++;
+            tok = strtok(nullptr, " ");
+        }
+
+        int lineStart = 0;
+        bool firstLine = true;
+        for (int i = 0; i < wordCount && s_scrollLineCount < MAX_SCROLL_LINES; i++) {
+            buildRtlDisplayLine(s_newsWordPtrs, lineStart, i + 1, firstLine,
+                s_newsLineBuf, sizeof(s_newsLineBuf));
+
+            if (tft.textWidth(s_newsLineBuf) > maxLineW && i > lineStart) {
+                buildRtlDisplayLine(s_newsWordPtrs, lineStart, i, firstLine,
+                    s_scrollLines[s_scrollLineCount], sizeof(s_scrollLines[0]));
+                s_scrollLineCount++;
+                lineStart = i;
+                firstLine = false;
+            }
+        }
+
+        if (lineStart < wordCount && s_scrollLineCount < MAX_SCROLL_LINES) {
+            buildRtlDisplayLine(s_newsWordPtrs, lineStart, wordCount, firstLine,
+                s_scrollLines[s_scrollLineCount], sizeof(s_scrollLines[0]));
+            s_scrollLineCount++;
+        }
+    }
+
+    tft.setFont(nullptr);
+}
+
+static void renderScrollFrame(int viewX, int viewY, int viewW, int viewH, int rightInset) {
+    if (!s_scrollSpriteReady) {
+        if (s_scrollSprite.createSprite(viewW, viewH)) {
+            s_scrollSpriteReady = true;
+        }
+    }
+
+    if (s_scrollSpriteReady) {
+        s_scrollSprite.fillSprite(TFT_BLACK);
+        s_scrollSprite.setFont(&Hebrew_Condensed_Regular_24);
+        s_scrollSprite.setTextSize(1);
+        s_scrollSprite.setTextDatum(TR_DATUM);
+        s_scrollSprite.setTextColor(0xE73C, TFT_BLACK);
+
+        int drawRightX = viewW - rightInset;
+        for (int i = 0; i < s_scrollLineCount; i++) {
+            int ly = (int)roundf((float)(i * SCROLL_LINE_H) - s_scrollOffsetPx);
+            if (ly + SCROLL_LINE_H < 0 || ly > viewH) continue;
+            s_scrollSprite.drawString(s_scrollLines[i], drawRightX, ly);
+        }
+
+        s_scrollSprite.setFont(nullptr);
+        s_scrollSprite.pushSprite(viewX, viewY);
+    }
+    else {
+        tft.fillRect(viewX, viewY, viewW, viewH, TFT_BLACK);
+        tft.setFont(&Hebrew_Condensed_Regular_24);
+        tft.setTextSize(1);
+        tft.setTextDatum(TR_DATUM);
+        tft.setTextColor(0xE73C, TFT_BLACK);
+
+        int drawRightX = viewX + viewW - rightInset;
+        for (int i = 0; i < s_scrollLineCount; i++) {
+            int ly = viewY + (int)roundf((float)(i * SCROLL_LINE_H) - s_scrollOffsetPx);
+            if (ly + SCROLL_LINE_H < viewY || ly > viewY + viewH) continue;
+            tft.drawString(s_scrollLines[i], drawRightX, ly);
+        }
+        tft.setFont(nullptr);
+    }
+}
+
+static void startNewsFlashScreen(void) {
+    tft.fillScreen(TFT_BLACK);
+    tft.drawRoundRect(10, 10, tft.width() - 20, tft.height() - 20, 12, 0x2945);
+
+    int srcIdx = findNextPopulatedSource(activeSourceIdx);
+    if (srcIdx < 0) {
+        newsFlashActive = false;
+        return;
+    }
+    activeSourceIdx = srcIdx;
+    NewsSource& src = newsSources[activeSourceIdx];
+
+    const int rightX = tft.width() - 24;
+    const int maxLineW = tft.width() - 48;
+
+    tft.setFont(&Hebrew_Condensed_Regular_24);
+    tft.setTextSize(1);
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(0xFD20, TFT_BLACK);
+    buildHebrewTitleRtl(src.headerHe, s_newsHeaderRtl, sizeof(s_newsHeaderRtl));
+    tft.drawString(s_newsHeaderRtl, rightX, 20);
+    tft.setFont(nullptr);
+
+    tft.drawFastHLine(22, 50, tft.width() - 44, 0x2945);
+
+    buildScrollLinesForSource(src, maxLineW);
+
+    const int viewX = 16;
+    const int viewY = 55;
+    const int viewW = tft.width() - 32;
+    const int viewH = tft.height() - 68;
+
+    // Start just below the bottom of the viewport so headlines scroll up smoothly
+    s_scrollOffsetPx = -(float)viewH;
+    s_lastScrollStepMs = millis();
+    renderScrollFrame(viewX, viewY, viewW, viewH, 8);
+}
+
+static void stepNewsFlashScroll(uint32_t now) {
+    const int viewX = 16;
+    const int viewY = 55;
+    const int viewW = tft.width() - 32;
+    const int viewH = tft.height() - 68;
+
+    if ((uint32_t)(now - s_lastScrollStepMs) < SCROLL_STEP_MS) return;
+    s_lastScrollStepMs = now;
+
+    s_scrollOffsetPx += SCROLL_STEP_PX;
+    float totalContentH = (float)(s_scrollLineCount * SCROLL_LINE_H);
+
+    // Finish once the last line scrolls past the top of the viewport
+    if (s_scrollOffsetPx >= totalContentH) {
+        newsFlashEndMs = now;
+        return;
+    }
+
+    renderScrollFrame(viewX, viewY, viewW, viewH, 8);
+}
+
+static void advanceAfterFlash(void) {
+    activeSourceIdx = (activeSourceIdx + 1) % NUM_SOURCES;
+}
+
+static void updateNewsFlashNonBlocking(void) {
+    uint32_t now = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+        if (!newsLoggedWaitingWifi) {
+            newsLoggedWaitingWifi = true;
+            Serial.println("[NEWS] Waiting for WiFi connection...");
+        }
+        return;
+    }
+    newsLoggedWaitingWifi = false;
+
+    if (newsFetchPending && (int32_t)(now - newsNextFetchMs) >= 0) {
+        newsFetchPending = false;
+        if (fetchAllNewsSources()) {
+            newsNextFetchMs = millis() + NEWS_FETCH_INTERVAL_MS;
+            newsFetchPending = true;
+        }
+        else {
+            newsNextFetchMs = millis() + NEWS_RETRY_INTERVAL_MS;
+            newsFetchPending = true;
+        }
+    }
+
+    if (!newsFlashActive) {
+        if (findNextPopulatedSource(activeSourceIdx) >= 0 && (int32_t)(now - newsNextCycleMs) >= 0) {
+            newsFlashActive = true;
+            newsFlashEndMs = now + NEWS_FLASH_DURATION_MS;
+            startNewsFlashScreen();
+        }
+    }
+    else {
+        stepNewsFlashScroll(now);
+        if ((int32_t)(now - newsFlashEndMs) >= 0) {
+            newsFlashActive = false;
+            newsNextCycleMs = now + 45000UL;
+            advanceAfterFlash();
+
+            tft.fillScreen(TFT_BLACK);
+            renderWeatherPanel();
+            renderFace(time_secs);
+        }
+    }
+}

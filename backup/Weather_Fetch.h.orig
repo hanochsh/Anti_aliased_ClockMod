@@ -1,0 +1,252 @@
+#pragma once
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <TimeLib.h>
+
+// Location & API credentials
+#define WX_TOWN         "Tel Aviv"
+#define WX_TOWN_URL     "Tel%20Aviv"
+#define WX_COUNTRY      "IL"
+#define OWM_API_KEY     "91697f781be1daa54d31d7b4bcb75e5b"
+#define WXBIT_API_KEY   "f846dc6a4520446f8d6861f4d4b7bcb2"
+
+// Refresh intervals (ms)
+static const uint32_t WX_FETCH_INTERVAL_MS = 15UL * 60UL * 1000UL; // 15 minutes
+static const uint32_t WX_RETRY_INTERVAL_MS = 60UL * 1000UL;        // 1 minute on error
+
+enum WeatherFetchState {
+    WX_IDLE = 0,
+    WX_FETCH_NOW,
+    WX_BACKOFF
+};
+
+static WeatherFetchState wxState = WX_FETCH_NOW;
+static uint32_t wxNextAttemptMs = 0;
+static bool wxDataUpdated = false;
+
+// Globals defined in main .ino
+struct ForecastSlot;
+extern int weatherTempC;
+extern int weatherHighC;
+extern int weatherLowC;
+extern int weatherPopPct;
+extern int weatherCondCode;
+extern bool weatherIsNight;
+extern const char* weatherCondition;
+extern ForecastSlot forecastSlots[3];
+extern bool timeValid;
+extern float time_secs;
+
+// Time helpers defined in NTP_Time.h
+extern time_t getLocalTime(void);
+
+// Forward declaration of panel renderer in main .ino
+static void renderWeatherPanel(void);
+
+static const char* mapWeatherCondition(int code, const char* fallbackDesc) {
+    if (code == 800) return "Clear Sky";
+    if (code == 801) return "Few Clouds";
+    if (code == 802) return "Scattered";
+    if (code == 803) return "Broken Clouds";
+    if (code == 804) return "Overcast";
+    if (code >= 200 && code < 300) return "Thunderstorm";
+    if (code >= 300 && code < 400) return "Drizzle";
+    if (code >= 500 && code < 600) return "Rain";
+    if (code >= 600 && code < 700) return "Snow";
+    if (code >= 700 && code < 800) return "Haze / Mist";
+    return (fallbackDesc && fallbackDesc[0]) ? fallbackDesc : "Weather";
+}
+
+static int getCurrentLocalHour24(void) {
+    if (timeValid) {
+        time_t loc = getLocalTime();
+        if (year(loc) > 2020) {
+            return hour(loc) % 24;
+        }
+    }
+    uint32_t secs = (uint32_t)time_secs % 86400UL;
+    return (int)((secs / 3600UL) % 24UL);
+}
+
+// Linearly interpolates a value across 3-hour OWM forecast points (step = 3.0 hours)
+static float interp3Hour(JsonArray list, float hoursAhead, const char* fieldName, float fallbackVal) {
+    if (list.isNull() || list.size() == 0) return fallbackVal;
+    if (hoursAhead <= 0.0f || list.size() == 1) {
+        if (strcmp(fieldName, "pop") == 0) {
+            return (list[0]["pop"] | (fallbackVal / 100.0f)) * 100.0f;
+        }
+        return list[0]["main"][fieldName] | fallbackVal;
+    }
+
+    float pos = hoursAhead / 3.0f;
+    size_t i0 = (size_t)floorf(pos);
+    if (i0 >= list.size() - 1) {
+        size_t last = list.size() - 1;
+        if (strcmp(fieldName, "pop") == 0) {
+            return (list[last]["pop"] | (fallbackVal / 100.0f)) * 100.0f;
+        }
+        return list[last]["main"][fieldName] | fallbackVal;
+    }
+
+    size_t i1 = i0 + 1;
+    float frac = pos - (float)i0;
+
+    float v0 = fallbackVal;
+    float v1 = fallbackVal;
+    if (strcmp(fieldName, "pop") == 0) {
+        v0 = (list[i0]["pop"] | (fallbackVal / 100.0f)) * 100.0f;
+        v1 = (list[i1]["pop"] | (fallbackVal / 100.0f)) * 100.0f;
+    }
+    else {
+        v0 = list[i0]["main"][fieldName] | fallbackVal;
+        v1 = list[i1]["main"][fieldName] | fallbackVal;
+    }
+
+    return v0 + (v1 - v0) * frac;
+}
+
+static bool fetchOpenWeatherNow(void) {
+    if (WiFi.status() != WL_CONNECTED) {
+        return false;
+    }
+
+    // cnt=8 covers ~24 hours of 3-hour steps
+    String url = "http://api.openweathermap.org/data/2.5/forecast?q="
+        WX_TOWN_URL "," WX_COUNTRY "&units=metric&cnt=8&APPID=" OWM_API_KEY;
+
+    WiFiClient client;
+    HTTPClient http;
+    http.setTimeout(3000);
+    http.setConnectTimeout(2000);
+
+    if (!http.begin(client, url)) {
+        Serial.printf("[WX] http.begin failed for URL: %s\n", url.c_str());
+        return false;
+    }
+
+    int httpCode = http.GET();
+    if (httpCode != HTTP_CODE_OK) {
+        String errBody = http.getString();
+        Serial.printf("[WX] HTTP error: %d | URL: %s | Body: %s\n",
+            httpCode, url.c_str(), errBody.c_str());
+        http.end();
+        return false;
+    }
+
+    String payload = http.getString();
+    http.end();
+
+    JsonDocument filter;
+    filter["list"][0]["dt"] = true;
+    filter["list"][0]["pop"] = true;
+    filter["list"][0]["main"]["temp"] = true;
+    filter["list"][0]["main"]["temp_min"] = true;
+    filter["list"][0]["main"]["temp_max"] = true;
+    filter["list"][0]["weather"][0]["id"] = true;
+    filter["list"][0]["weather"][0]["main"] = true;
+    filter["list"][0]["weather"][0]["icon"] = true;
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+    if (err) {
+        Serial.printf("[WX] JSON parse failed: %s\n", err.c_str());
+        return false;
+    }
+
+    JsonArray list = doc["list"].as<JsonArray>();
+    if (list.isNull() || list.size() == 0) {
+        Serial.println("[WX] Empty forecast list in JSON");
+        return false;
+    }
+
+    // Current / nearest slot (index 0)
+    float tempNow = list[0]["main"]["temp"] | 0.0f;
+    float popNow = (list[0]["pop"] | 0.0f) * 100.0f;
+    int condCode = list[0]["weather"][0]["id"] | 800;
+    const char* condMain = list[0]["weather"][0]["main"] | "Clear";
+    const char* iconStr = list[0]["weather"][0]["icon"] | "01d";
+
+    // Compute 24-hour High and Low across all fetched 3-hour entries
+    float dayMin = tempNow;
+    float dayMax = tempNow;
+    for (JsonObject item : list) {
+        float t = item["main"]["temp"] | tempNow;
+        float tMin = item["main"]["temp_min"] | t;
+        float tMax = item["main"]["temp_max"] | t;
+        if (tMin < dayMin) dayMin = tMin;
+        if (t < dayMin)    dayMin = t;
+        if (tMax > dayMax) dayMax = tMax;
+        if (t > dayMax)    dayMax = t;
+    }
+
+    weatherTempC = (int)roundf(tempNow);
+    weatherLowC = (int)roundf(dayMin);
+    weatherHighC = (int)roundf(dayMax);
+    weatherPopPct = (int)roundf(constrain(popNow, 0.0f, 100.0f));
+    weatherCondCode = condCode;
+    weatherIsNight = (strlen(iconStr) >= 3 && iconStr[2] == 'n');
+    weatherCondition = mapWeatherCondition(condCode, condMain);
+
+    // 2-hour step intervals (+2h, +4h, +6h) in 24-hour format (00:00 - 23:00)
+    int baseHour24 = getCurrentLocalHour24();
+    for (int i = 0; i < 3; i++) {
+        int hoursAhead = (i + 1) * 2;
+        int slotHour24 = (baseHour24 + hoursAhead) % 24;
+        snprintf(forecastSlots[i].label, sizeof(forecastSlots[i].label), "%02d:00", slotHour24);
+
+        float interpTemp = interp3Hour(list, (float)hoursAhead, "temp", tempNow);
+        float interpPop = interp3Hour(list, (float)hoursAhead, "pop", popNow);
+
+        forecastSlots[i].tempC = (int)roundf(interpTemp);
+        forecastSlots[i].popPct = (int)roundf(constrain(interpPop, 0.0f, 100.0f));
+
+        // Nearest 3h entry determines icon/night flag
+        size_t nearestIdx = min((size_t)((hoursAhead + 1) / 3), (size_t)(list.size() - 1));
+        forecastSlots[i].condCode = list[nearestIdx]["weather"][0]["id"] | condCode;
+        const char* sIcon = list[nearestIdx]["weather"][0]["icon"] | "01d";
+        forecastSlots[i].isNight = (strlen(sIcon) >= 3 && sIcon[2] == 'n');
+    }
+
+    wxDataUpdated = true;
+    Serial.printf("[WX] Updated %s: %dC (H:%dC L:%dC) PoP:%d%% - %s | 2h Slots: %s=%dC(%d%%), %s=%dC(%d%%), %s=%dC(%d%%)\n",
+        WX_TOWN, weatherTempC, weatherHighC, weatherLowC, weatherPopPct, weatherCondition,
+        forecastSlots[0].label, forecastSlots[0].tempC, forecastSlots[0].popPct,
+        forecastSlots[1].label, forecastSlots[1].tempC, forecastSlots[1].popPct,
+        forecastSlots[2].label, forecastSlots[2].tempC, forecastSlots[2].popPct);
+    return true;
+}
+
+// Non-blocking scheduler: call from loop()
+static void updateWeatherNonBlocking(void) {
+    uint32_t nowMs = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+
+    if (wxState == WX_IDLE && (int32_t)(nowMs - wxNextAttemptMs) >= 0) {
+        wxState = WX_FETCH_NOW;
+    }
+    else if (wxState == WX_BACKOFF && (int32_t)(nowMs - wxNextAttemptMs) >= 0) {
+        wxState = WX_FETCH_NOW;
+    }
+
+    if (wxState == WX_FETCH_NOW) {
+        if (fetchOpenWeatherNow()) {
+            wxState = WX_IDLE;
+            wxNextAttemptMs = millis() + WX_FETCH_INTERVAL_MS;
+        }
+        else {
+            wxState = WX_BACKOFF;
+            wxNextAttemptMs = millis() + WX_RETRY_INTERVAL_MS;
+        }
+    }
+
+    if (wxDataUpdated) {
+        wxDataUpdated = false;
+        renderWeatherPanel();
+    }
+}
